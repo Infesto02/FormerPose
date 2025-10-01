@@ -6,13 +6,56 @@ import torch
 from torch.utils.data import Dataset
 from pathlib import Path
 
+# in data/occlusion_linemod.py (or utils/point_utils.py)
+import numpy as np
+
+def naive_fps_numpy(points: np.ndarray, k: int):
+    """
+    points: (M,3)
+    returns indices of length k
+    O(M*k) algorithm, fine for <=4096.
+    """
+    M = points.shape[0]
+    if k >= M:
+        return np.arange(M)
+    inds = np.zeros(k, dtype=np.int64)
+    inds[0] = np.random.randint(0, M)
+    dists = np.linalg.norm(points - points[inds[0:1]], axis=1)
+    for i in range(1, k):
+        idx = np.argmax(dists)
+        inds[i] = idx
+        newd = np.linalg.norm(points - points[idx:idx+1], axis=1)
+        dists = np.minimum(dists, newd)
+    return inds
+
+def sample_points_fps_or_random(pts: np.ndarray, num_points: int, use_fps: bool=True):
+    M = pts.shape[0]
+    if M == 0:
+        return np.zeros((num_points,3), dtype=np.float32)
+    if M >= num_points:
+        if use_fps:
+            inds = naive_fps_numpy(pts, num_points)
+            return pts[inds]
+        else:
+            idx = np.random.choice(M, size=num_points, replace=False)
+            return pts[idx]
+    else:
+        # pad by random sampling with replacement
+        idx = np.random.choice(M, size=(num_points - M), replace=True)
+        return np.concatenate([pts, pts[idx]], axis=0)
+
+
 # Default intrinsics (change if your dataset provides different K)
 DEFAULT_K = np.array([[572.4114, 0., 325.2611],
                       [0., 573.57043, 242.04899],
                       [0., 0., 1.]], dtype=np.float32)
 
 
-def depth_to_pointcloud(depth, K, mask=None, depth_scale=0.001, num_points=1024):
+def depth_to_pointcloud(depth, K, mask=None, depth_scale=0.001, num_points=1024, use_fps=True):
+    """
+    Convert depth map (and optional mask) to 3D point cloud.
+    Will use FPS (Open3D if installed, else naive NumPy).
+    """
     if depth is None:
         return np.zeros((num_points, 3), dtype=np.float32)
 
@@ -28,10 +71,7 @@ def depth_to_pointcloud(depth, K, mask=None, depth_scale=0.001, num_points=1024)
         m_ys, m_xs = np.where(mask > 0)
         masked_set = set(zip(m_ys, m_xs))
         coords = [(y, x) for (y, x) in zip(ys, xs) if (y, x) in masked_set]
-        if len(coords) == 0:
-            # fallback to any valid depth if mask selects none
-            ys = ys; xs = xs
-        else:
+        if len(coords) > 0:
             ys, xs = zip(*coords)
             ys, xs = np.array(ys), np.array(xs)
 
@@ -45,16 +85,23 @@ def depth_to_pointcloud(depth, K, mask=None, depth_scale=0.001, num_points=1024)
     xs_f = (xs.astype(np.float32) - cx) * zs / fx
     ys_f = (ys.astype(np.float32) - cy) * zs / fy
     pts = np.stack([xs_f, ys_f, zs], axis=1)  # [M,3]
-    M = pts.shape[0]
 
-    if M >= num_points:
-        idx = np.random.choice(M, num_points, replace=False)
-        pts = pts[idx]
-    else:
-        idx = np.random.choice(M, num_points - M, replace=True)
-        pts = np.concatenate([pts, pts[idx]], axis=0)
+    # --- Sampling step ---
+    try:
+        import open3d as o3d
+        if use_fps:
+            pcd = o3d.geometry.PointCloud()
+            pcd.points = o3d.utility.Vector3dVector(pts)
+            downpcd = pcd.farthest_point_down_sample(num_points)
+            pts = np.asarray(downpcd.points)
+        else:
+            pts = sample_points_fps_or_random(pts, num_points, use_fps=False)
+    except ImportError:
+        # Fallback: always use numpy-based FPS/random
+        pts = sample_points_fps_or_random(pts, num_points, use_fps=use_fps)
 
     return pts.astype(np.float32)
+
 
 
 def sanitize_entry_line(line):
@@ -63,21 +110,41 @@ def sanitize_entry_line(line):
 
 
 class OcclusionLineMODDataset(Dataset):
-    def __init__(self, ann_txt, root_dir, num_points=1024, img_size=224, depth_scale=0.001, require_files=True):
-        """
-        require_files: if True, raise error when any required file is missing.
-                       if False, uses fallback dummy data (useful for smoke tests).
-        """
+    def __init__(self, ann_txt, root_dir, num_points=512, img_size=224, depth_scale=0.001, require_files=True):
+        
         super().__init__()
         self.root = Path(root_dir)
-        with open(ann_txt, "r", encoding="latin1") as f:
-            raw = f.read().splitlines()
-        self.entries = [sanitize_entry_line(l) for l in raw if l.strip()]
         self.num_points = num_points
         self.img_size = img_size
         self.depth_scale = depth_scale
         self.K = DEFAULT_K
         self.require_files = require_files
+
+        ann_path = Path(ann_txt)
+        entries = []
+
+        if ann_path.is_dir():
+            # gather all .txt files under the directory (e.g. anns/*/train.txt)
+            for p in sorted(ann_path.rglob("*.txt")):
+                try:
+                    with p.open("r", encoding="latin1") as f:
+                        raw = [line.strip() for line in f.read().splitlines() if line.strip()]
+                        entries.extend([sanitize_entry_line(l) for l in raw])
+                except Exception as e:
+                    # don't crash on a single bad file; warn & continue
+                    print(f"Warning: failed reading {p}: {e}")
+        elif ann_path.is_file():
+            with ann_path.open("r", encoding="latin1") as f:
+                raw = f.read().splitlines()
+            entries = [sanitize_entry_line(l) for l in raw if l.strip()]
+        else:
+            raise FileNotFoundError(f"Annotation path {ann_txt} not found")
+
+        if len(entries) == 0:
+            raise RuntimeError(f"No annotation lines found in {ann_txt}")
+
+        self.entries = entries
+
 
     def __len__(self):
         return len(self.entries)
